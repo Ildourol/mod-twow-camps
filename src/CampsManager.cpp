@@ -71,7 +71,7 @@ bool IdList(std::string const& text, std::set<uint32_t>& out)
 bool Manager::SafeGameObject(uint32_t entry) const
 {
     auto t = sObjectMgr.GetGameObjectInfo(entry);
-    if (!t) return false;
+    if (!t || t->name.empty()) return false;
     if (t->type != GAMEOBJECT_TYPE_GENERIC && 
         t->type != GAMEOBJECT_TYPE_CHAIR && 
         t->type != GAMEOBJECT_TYPE_SPELL_FOCUS && 
@@ -115,31 +115,67 @@ static char const* GetItemClassName(uint32_t type)
         default: return "Items";
     }
 }
+Override const* Manager::FindOverride(uint32_t entry, uint8_t kind) const
+{
+    auto ov = overrides.find({kind, entry});
+    return ov != overrides.end() ? &ov->second : nullptr;
+}
 bool Manager::SafeCreature(uint32_t entry) const
 {
     auto c = sObjectMgr.GetCreatureTemplate(entry);
-    if (!c || c->display_id[0] == 0 || c->rank == CREATURE_ELITE_WORLDBOSS) return false;
+    if (!c || c->name.empty() || c->display_id[0] == 0 ||
+        !sCreatureDisplayInfoStore.LookupEntry(c->display_id[0]) ||
+        !std::isfinite(c->scale) || c->scale <= 0.0f) return false;
+    if (c->rank != CREATURE_ELITE_NORMAL || c->script_id || c->phase_quest_id ||
+        c->npc_flags || c->loot_id || c->pickpocket_loot_id || c->skinning_loot_id ||
+        c->gold_max || c->trainer_id || c->vendor_id) return false;
+    if (c->flags_extra & (CREATURE_FLAG_EXTRA_INVISIBLE | CREATURE_FLAG_EXTRA_NO_TARGET |
+                          CREATURE_FLAG_EXTRA_INSTANCE_BIND | CREATURE_FLAG_EXTRA_GUARD)) return false;
     if (entry == 1842) return false;
-    return true;
+    auto q = sObjectMgr.GetCreatureQuestRelationsMapBounds(entry);
+    auto involved = sObjectMgr.GetCreatureQuestInvolvedRelationsMapBounds(entry);
+    return q.first == q.second && involved.first == involved.second;
 }
 bool Manager::SafeItem(uint32_t entry) const
 {
     auto proto = sObjectMgr.GetItemPrototype(entry);
-    return proto && proto->DisplayInfoID != 0;
+    return proto && !proto->Name1.empty() && proto->DisplayInfoID != 0 &&
+           proto->ScriptId == 0 && proto->StartQuest == 0;
 }
 bool Manager::Safe(uint32_t entry, uint8_t kind) const
 {
-    auto ov = overrides.find(entry);
-    if (ov != overrides.end() && !ov->second.enabled) return false;
-    if (ov != overrides.end() && ov->second.player) return true;
+    auto validTemplate = [&]() -> bool
+    {
+        if (kind == 1)
+        {
+            auto c = sObjectMgr.GetCreatureTemplate(entry);
+            return c && !c->name.empty() && c->display_id[0] != 0 &&
+                   sCreatureDisplayInfoStore.LookupEntry(c->display_id[0]) &&
+                   std::isfinite(c->scale) && c->scale > 0.0f;
+        }
+        if (kind == 2)
+        {
+            auto p = sObjectMgr.GetItemPrototype(entry);
+            return p && !p->Name1.empty() && p->DisplayInfoID != 0;
+        }
+        auto t = sObjectMgr.GetGameObjectInfo(entry);
+        return t && !t->name.empty() && t->displayId != 0 &&
+               std::isfinite(t->size) && t->size > 0 &&
+               sGameObjectDisplayInfoStore.LookupEntry(t->displayId);
+    };
+    if (auto ov = FindOverride(entry, kind))
+    {
+        if (!ov->enabled || !ov->player) return false;
+        return validTemplate();
+    }
     if (kind == 1) return SafeCreature(entry);
     if (kind == 2) return SafeItem(entry);
     return SafeGameObject(entry);
 }
 CatalogEntry Manager::GetTemplate(uint32_t entry, uint8_t kind) const
 {
-    CatalogEntry out{entry, 0, 0, 1.0f, "", "Miscellaneous", true, kind};
-    auto ov = overrides.find(entry);
+    CatalogEntry out{entry, 0, 0, 1.0f, "", "Miscellaneous", false, kind};
+    auto ov = FindOverride(entry, kind);
     if (kind == 1)
     {
         if (auto c = sObjectMgr.GetCreatureTemplate(entry))
@@ -148,9 +184,8 @@ CatalogEntry Manager::GetTemplate(uint32_t entry, uint8_t kind) const
             out.type = c->type;
             out.size = c->scale > 0.0f ? c->scale : 1.0f;
             out.name = c->name.substr(0, 48);
-            out.category = GetCreatureTypeName(c->type);
-            out.player = (ov == overrides.end() || ov->second.player);
-            if (ov != overrides.end() && !ov->second.category.empty()) out.category = ov->second.category;
+            out.category = (ov && !ov->category.empty()) ? ov->category : GetCreatureTypeName(c->type);
+            out.player = Safe(entry, 1);
         }
     }
     else if (kind == 2)
@@ -161,9 +196,8 @@ CatalogEntry Manager::GetTemplate(uint32_t entry, uint8_t kind) const
             out.type = proto->Class;
             out.size = 1.0f;
             out.name = proto->Name1.substr(0, 48);
-            out.category = GetItemClassName(proto->Class);
-            out.player = (ov == overrides.end() || ov->second.player);
-            if (ov != overrides.end() && !ov->second.category.empty()) out.category = ov->second.category;
+            out.category = (ov && !ov->category.empty()) ? ov->category : GetItemClassName(proto->Class);
+            out.player = Safe(entry, 2);
         }
     }
     else
@@ -174,11 +208,17 @@ CatalogEntry Manager::GetTemplate(uint32_t entry, uint8_t kind) const
             out.type = t->type;
             out.size = t->size;
             out.name = t->name.substr(0, 48);
-            out.category = (t->type == GAMEOBJECT_TYPE_MAP_OBJECT) ? "Buildings" :
-                           (t->type == GAMEOBJECT_TYPE_CHAIR) ? "Furniture" :
-                           (t->type == GAMEOBJECT_TYPE_SPELL_FOCUS) ? "Fire & Light" :
-                           (ov != overrides.end() && !ov->second.category.empty() ? ov->second.category : Category(t->name));
-            out.player = (ov == overrides.end() || ov->second.player);
+            std::string inferred = Category(t->name);
+            if (ov && !ov->category.empty())
+                out.category = ov->category;
+            else if (inferred != "Miscellaneous")
+                out.category = inferred;
+            else
+                out.category = (t->type == GAMEOBJECT_TYPE_MAP_OBJECT) ? "Buildings" :
+                               (t->type == GAMEOBJECT_TYPE_CHAIR) ? "Furniture" :
+                               (t->type == GAMEOBJECT_TYPE_SPELL_FOCUS) ? "Fire & Light" :
+                               "Miscellaneous";
+            out.player = Safe(entry, 0);
         }
     }
     return out;
@@ -210,8 +250,8 @@ void Manager::Load()
     WorldDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS camps_schema (id TINYINT UNSIGNED NOT NULL PRIMARY KEY, version INT UNSIGNED NOT NULL) ENGINE=InnoDB");
     WorldDatabase.DirectExecute("INSERT IGNORE INTO camps_schema (id,version) VALUES (1,1)");
     WorldDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS camps_camp (account INT UNSIGNED NOT NULL PRIMARY KEY, map INT UNSIGNED NOT NULL, x FLOAT NOT NULL, y FLOAT NOT NULL, z FLOAT NOT NULL, o FLOAT NOT NULL, public_visit TINYINT UNSIGNED NOT NULL DEFAULT 0, radius FLOAT NOT NULL DEFAULT 40) ENGINE=InnoDB");
-    WorldDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS camps_prop (guid INT UNSIGNED NOT NULL PRIMARY KEY, account INT UNSIGNED NOT NULL, camp INT UNSIGNED NOT NULL DEFAULT 0, entry INT UNSIGNED NOT NULL, KEY owner_index (account), KEY camp_index (camp)) ENGINE=InnoDB");
-    WorldDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS camps_catalog_override (entry INT UNSIGNED NOT NULL PRIMARY KEY, enabled TINYINT UNSIGNED NOT NULL DEFAULT 1, player_allowed TINYINT UNSIGNED NOT NULL DEFAULT 0, category VARCHAR(32) NOT NULL DEFAULT '', notes VARCHAR(255) NOT NULL DEFAULT '') ENGINE=InnoDB");
+    WorldDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS camps_prop (guid INT UNSIGNED NOT NULL, kind TINYINT UNSIGNED NOT NULL, account INT UNSIGNED NOT NULL, camp INT UNSIGNED NOT NULL DEFAULT 0, entry INT UNSIGNED NOT NULL, PRIMARY KEY (guid, kind), KEY owner_index (account), KEY camp_index (camp)) ENGINE=InnoDB");
+    WorldDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS camps_catalog_override (entry INT UNSIGNED NOT NULL, kind TINYINT UNSIGNED NOT NULL, enabled TINYINT UNSIGNED NOT NULL DEFAULT 1, player_allowed TINYINT UNSIGNED NOT NULL DEFAULT 0, category VARCHAR(32) NOT NULL DEFAULT '', notes VARCHAR(255) NOT NULL DEFAULT '', PRIMARY KEY (entry, kind)) ENGINE=InnoDB");
     // Fresh installs create the complete schema above. Never ALTER existing tables
     // during startup/reload: MySQL does not support ADD COLUMN IF NOT EXISTS.
     // Count every column used by the module before issuing any data queries.
@@ -219,11 +259,11 @@ void Manager::Load()
         "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("
         "(TABLE_NAME='camps_schema' AND COLUMN_NAME IN ('id','version')) OR "
         "(TABLE_NAME='camps_camp' AND COLUMN_NAME IN ('account','map','x','y','z','o','public_visit','radius')) OR "
-        "(TABLE_NAME='camps_prop' AND COLUMN_NAME IN ('guid','account','camp','entry')) OR "
-        "(TABLE_NAME='camps_catalog_override' AND COLUMN_NAME IN ('entry','enabled','player_allowed','category','notes')))"));
-    if (!columns || columns->Fetch()[0].GetUInt32() != 19)
+        "(TABLE_NAME='camps_prop' AND COLUMN_NAME IN ('guid','kind','account','camp','entry')) OR "
+        "(TABLE_NAME='camps_catalog_override' AND COLUMN_NAME IN ('entry','kind','enabled','player_allowed','category','notes')))"));
+    if (!columns || columns->Fetch()[0].GetUInt32() != 21)
     {
-        sLog.outError("[camps] Required world database columns are missing or could not be verified (including camps_camp.radius). Disabled; existing camp data is preserved. See README.md: Database and Configuration.");
+        sLog.outError("[camps] Required world database columns are missing or could not be verified (including camps_camp.radius and typed kind columns). Disabled; existing camp data is preserved. See README.md: Database and Configuration.");
         return;
     }
     std::unique_ptr<QueryResult> schema(WorldDatabase.Query("SELECT version FROM camps_schema WHERE id=1"));
@@ -232,7 +272,7 @@ void Manager::Load()
     bool requireInnoDB = sConfig.GetBoolDefault("Camps.RequireInnoDB", false);
     if (requireInnoDB && (!engines || engines->Fetch()[0].GetUInt32() != 5))
     {
-        sLog.outError("[camps] Transactional tables required; see docs/database.md. Disabled.");
+        sLog.outError("[camps] Transactional tables required; see README.md: Database and Configuration. Disabled.");
         return;
     }
     if (!engines || engines->Fetch()[0].GetUInt32() != 5)
@@ -253,31 +293,33 @@ void Manager::Load()
         if (!camp.owner || !MapManager::IsValidMapCoord(camp.map,camp.pos.x,camp.pos.y,camp.pos.z,camp.pos.o)) return;
         camps.emplace(camp.owner,camp);
     } while (rows->NextRow());
-    rows.reset(WorldDatabase.Query("SELECT guid,account,camp,entry FROM camps_prop ORDER BY guid LIMIT 10000"));
+    rows.reset(WorldDatabase.Query("SELECT guid,kind,account,camp,entry FROM camps_prop ORDER BY kind,guid LIMIT 10000"));
     if (rows) do
     {
         auto f = rows->Fetch(); Prop prop;
-        prop.guid=f[0].GetUInt32(); prop.owner=f[1].GetUInt32(); prop.camp=f[2].GetUInt32(); prop.entry=f[3].GetUInt32();
-        auto godata=sObjectMgr.GetGOData(prop.guid);
-        auto crdata=godata ? nullptr : sObjectMgr.GetCreatureData(prop.guid);
-        if ((!godata && !crdata) || !prop.owner || (prop.camp && (prop.camp != prop.owner || !camps.count(prop.camp))))
-        { sLog.outError("[camps] Ownership/native spawn mismatch; repair required. Disabled."); return; }
-        if (godata)
+        prop.guid=f[0].GetUInt32(); prop.kind=f[1].GetUInt8(); prop.owner=f[2].GetUInt32(); prop.camp=f[3].GetUInt32(); prop.entry=f[4].GetUInt32();
+        if (!prop.owner || (prop.camp && (prop.camp != prop.owner || !camps.count(prop.camp))) || prop.kind > 1)
+        { sLog.outError("[camps] Ownership/camp mismatch; repair required. Disabled."); return; }
+        if (prop.kind == 1)
         {
-            if (godata->id != prop.entry) { sLog.outError("[camps] GO entry mismatch. Disabled."); return; }
-            prop.kind=0; prop.map=godata->position.mapId;
-            prop.pos={godata->position.x,godata->position.y,godata->position.z,godata->position.o};
+            auto crdata=sObjectMgr.GetCreatureData(prop.guid);
+            if (!crdata || crdata->creature_id[0] != prop.entry)
+            { sLog.outError("[camps] Creature entry mismatch for guid %u (entry %u). Disabled.", prop.guid, prop.entry); return; }
+            prop.map=crdata->position.mapId;
+            prop.pos={crdata->position.x,crdata->position.y,crdata->position.z,crdata->position.o};
         }
         else
         {
-            if (crdata->creature_id[0] != prop.entry) { sLog.outError("[camps] Creature entry mismatch. Disabled."); return; }
-            prop.kind=1; prop.map=crdata->position.mapId;
-            prop.pos={crdata->position.x,crdata->position.y,crdata->position.z,crdata->position.o};
+            auto godata=sObjectMgr.GetGOData(prop.guid);
+            if (!godata || godata->id != prop.entry)
+            { sLog.outError("[camps] GO entry mismatch for guid %u (entry %u). Disabled.", prop.guid, prop.entry); return; }
+            prop.map=godata->position.mapId;
+            prop.pos={godata->position.x,godata->position.y,godata->position.z,godata->position.o};
         }
-        props.emplace(prop.guid,prop);
+        props.emplace(std::make_pair(prop.kind, prop.guid), prop);
     } while (rows->NextRow());
-    rows.reset(WorldDatabase.Query("SELECT entry,enabled,player_allowed,category FROM camps_catalog_override ORDER BY entry LIMIT 20000"));
-    if (rows) do { auto f=rows->Fetch(); overrides.emplace(f[0].GetUInt32(),Override{f[1].GetBool(),f[2].GetBool(),f[3].GetCppString().substr(0,32)}); } while(rows->NextRow());
+    rows.reset(WorldDatabase.Query("SELECT entry,kind,enabled,player_allowed,category FROM camps_catalog_override ORDER BY kind,entry LIMIT 20000"));
+    if (rows) do { auto f=rows->Fetch(); overrides.emplace(std::make_pair(f[1].GetUInt8(),f[0].GetUInt32()),Override{f[2].GetBool(),f[3].GetBool(),f[4].GetCppString().substr(0,32)}); } while(rows->NextRow());
     if(camps.size()!=counts->Fetch()[0].GetUInt32() || props.size()!=counts->Fetch()[1].GetUInt32() || overrides.size()!=counts->Fetch()[2].GetUInt32())
     { sLog.outError("[camps] Incomplete table load; disabled."); return; }
     enabled=true;
@@ -417,7 +459,7 @@ bool Manager::Begin(Player* p, Client& c, uint32_t entry, Prop const* source, bo
     {
         if(!Current(*source)) return false;
         if(source->map!=p->GetMapId() || (!c.gmMode && (source->owner!=Account(p) || source->camp!=Account(p)))) return false;
-        for(auto const& pair:clients) if(pair.second.edit.source==source->guid) return false;
+        for(auto const& pair:clients) if(pair.second.edit.source==source->guid && pair.second.edit.kind==source->kind) return false;
     }
     Transform pos=source ? source->pos : Position(p);
     if(!source) { pos.x+=3*std::cos(pos.o); pos.y+=3*std::sin(pos.o); }
@@ -467,7 +509,7 @@ void Manager::Push(Client& c, Undo::Kind kind, Prop const& prop)
     for(auto& pair:clients) if(&pair.second!=&c)
     {
         auto& history=pair.second.undo;
-        history.erase(std::remove_if(history.begin(),history.end(),[&](Undo const& u){ return u.before.guid==prop.guid; }),history.end());
+        history.erase(std::remove_if(history.begin(),history.end(),[&](Undo const& u){ return u.before.guid==prop.guid && u.before.kind==prop.kind; }),history.end());
     }
     if(c.undo.size()>=20) c.undo.pop_front(); c.undo.push_back({kind,prop});
 }
@@ -482,7 +524,7 @@ bool Manager::Save(Player* p, Client& c, Prop& result)
     {
         if(e.source)
         {
-            auto it=props.find(e.source); if(it==props.end() || !Current(it->second) || (!c.gmMode && it->second.owner!=Account(p))) return false;
+            auto it=props.find({e.kind, e.source}); if(it==props.end() || !Current(it->second) || (!c.gmMode && it->second.owner!=Account(p))) return false;
             Prop old=it->second;
             if(!StartTransaction()) return false;
             CreatureData originalData=*sObjectMgr.GetCreatureData(old.guid);
@@ -501,7 +543,7 @@ bool Manager::Save(Player* p, Client& c, Prop& result)
             if (it->second.camp == 0 && camps.count(Account(p)))
             {
                 it->second.camp = Account(p);
-                WorldDatabase.PExecute("UPDATE camps_prop SET camp=%u WHERE guid=%u", Account(p), old.guid);
+                WorldDatabase.PExecute("UPDATE camps_prop SET camp=%u WHERE guid=%u AND kind=1", Account(p), old.guid);
             }
             it->second.pos=e.working; result=it->second; Push(c,Undo::Move,old); e=Edit{}; return true;
         }
@@ -517,15 +559,15 @@ bool Manager::Save(Player* p, Client& c, Prop& result)
         if(!StartTransaction()) return false;
         cr->SaveToDB(e.map);
         sObjectMgr.NewOrExistCreatureData(guid).instanciatedContinentInstanceId=e.instance;
-        WorldDatabase.PExecute("INSERT INTO camps_prop (guid,account,camp,entry) VALUES (%u,%u,%u,%u)",guid,result.owner,result.camp,result.entry);
+        WorldDatabase.PExecute("INSERT INTO camps_prop (guid,kind,account,camp,entry) VALUES (%u,1,%u,%u,%u)",guid,result.owner,result.camp,result.entry);
         if(!Commit()) { sObjectMgr.DeleteCreatureData(guid); Cancel(c); return false; }
         if(!cr->LoadFromDB(guid,p->GetMap())) { failed=true; enabled=false; Cancel(c); return false; }
         p->GetMap()->Add(cr.release()); sObjectMgr.AddCreatureToGrid(guid,sObjectMgr.GetCreatureData(guid));
-        props.emplace(guid,result); Push(c,Undo::Create,result); Cancel(c); return true;
+        props.emplace(std::make_pair(uint8_t(1), guid), result); Push(c,Undo::Create,result); Cancel(c); return true;
     }
     if(e.source)
     {
-        auto it=props.find(e.source); if(it==props.end() || !Current(it->second) || (!c.gmMode && it->second.owner!=Account(p))) return false;
+        auto it=props.find({e.kind, e.source}); if(it==props.end() || !Current(it->second) || (!c.gmMode && it->second.owner!=Account(p))) return false;
         Prop old=it->second;
         if(!StartTransaction()) return false;
         GameObjectData originalData=*sObjectMgr.GetGOData(old.guid);
@@ -544,7 +586,7 @@ bool Manager::Save(Player* p, Client& c, Prop& result)
         if (it->second.camp == 0 && camps.count(Account(p)))
         {
             it->second.camp = Account(p);
-            WorldDatabase.PExecute("UPDATE camps_prop SET camp=%u WHERE guid=%u", Account(p), old.guid);
+            WorldDatabase.PExecute("UPDATE camps_prop SET camp=%u WHERE guid=%u AND kind=0", Account(p), old.guid);
         }
         it->second.pos=e.working; result=it->second; Push(c,Undo::Move,old); e=Edit{}; return true;
     }
@@ -558,11 +600,11 @@ bool Manager::Save(Player* p, Client& c, Prop& result)
     if(!StartTransaction()) return false;
     object->SetRespawnTime(300); object->SaveToDB(e.map);
     sObjectMgr.NewGOData(guid).instanciatedContinentInstanceId=e.instance;
-    WorldDatabase.PExecute("INSERT INTO camps_prop (guid,account,camp,entry) VALUES (%u,%u,%u,%u)",guid,result.owner,result.camp,result.entry);
+    WorldDatabase.PExecute("INSERT INTO camps_prop (guid,kind,account,camp,entry) VALUES (%u,0,%u,%u,%u)",guid,result.owner,result.camp,result.entry);
     if(!Commit()) { sObjectMgr.DeleteGOData(guid); Cancel(c); return false; }
     if(!object->LoadFromDB(guid,p->GetMap())) { failed=true; enabled=false; Cancel(c); return false; }
     p->GetMap()->Add(object.release()); sObjectMgr.AddGameobjectToGrid(guid,sObjectMgr.GetGOData(guid));
-    props.emplace(guid,result); Push(c,Undo::Create,result); Cancel(c); return true;
+    props.emplace(std::make_pair(uint8_t(0), guid), result); Push(c,Undo::Create,result); Cancel(c); return true;
 }
 bool Manager::Erase(Prop const& prop)
 {
@@ -586,7 +628,7 @@ bool Manager::Erase(Prop const& prop)
             sObjectMgr.DeleteCreatureData(prop.guid);
             WorldDatabase.PExecute("DELETE FROM creature WHERE guid=%u", prop.guid);
         }
-        WorldDatabase.PExecute("DELETE FROM camps_prop WHERE guid=%u", prop.guid);
+        WorldDatabase.PExecute("DELETE FROM camps_prop WHERE guid=%u AND kind=1", prop.guid);
         if(!Commit())
         {
             if(hasData)
@@ -619,7 +661,7 @@ bool Manager::Erase(Prop const& prop)
             sObjectMgr.DeleteGOData(prop.guid);
             WorldDatabase.PExecute("DELETE FROM gameobject WHERE guid=%u", prop.guid);
         }
-        WorldDatabase.PExecute("DELETE FROM camps_prop WHERE guid=%u", prop.guid);
+        WorldDatabase.PExecute("DELETE FROM camps_prop WHERE guid=%u AND kind=0", prop.guid);
         if(!Commit())
         {
             if(hasData)
@@ -634,12 +676,12 @@ bool Manager::Erase(Prop const& prop)
             if (auto go = dynamic_cast<GameObject*>(object)) { go->SetRespawnTime(0); go->Delete(); }
         }
     }
-    props.erase(prop.guid);
+    props.erase({prop.kind, prop.guid});
     return true;
 }
 bool Manager::Restore(Prop const& prop)
 {
-    auto map=sMapMgr.FindMap(prop.map,sMapMgr.GetContinentInstanceId(prop.map,prop.pos.x,prop.pos.y)); if(!map || props.count(prop.guid)) return false;
+    auto map=sMapMgr.FindMap(prop.map,sMapMgr.GetContinentInstanceId(prop.map,prop.pos.x,prop.pos.y)); if(!map || props.count({prop.kind, prop.guid})) return false;
     if (prop.kind == 1)
     {
         if (sObjectMgr.GetCreatureData(prop.guid)) return false;
@@ -650,10 +692,10 @@ bool Manager::Restore(Prop const& prop)
         if(!StartTransaction()) return false;
         cr->SaveToDB(prop.map);
         sObjectMgr.NewOrExistCreatureData(prop.guid).instanciatedContinentInstanceId=map->GetInstanceId();
-        WorldDatabase.PExecute("INSERT INTO camps_prop (guid,account,camp,entry) VALUES (%u,%u,%u,%u)",prop.guid,prop.owner,prop.camp,prop.entry);
+        WorldDatabase.PExecute("INSERT INTO camps_prop (guid,kind,account,camp,entry) VALUES (%u,1,%u,%u,%u)",prop.guid,prop.owner,prop.camp,prop.entry);
         if(!Commit()) { sObjectMgr.DeleteCreatureData(prop.guid); return false; }
         if(!cr->LoadFromDB(prop.guid,map)) { failed=true; enabled=false; return false; }
-        map->Add(cr.release()); sObjectMgr.AddCreatureToGrid(prop.guid,sObjectMgr.GetCreatureData(prop.guid)); props.emplace(prop.guid,prop); return true;
+        map->Add(cr.release()); sObjectMgr.AddCreatureToGrid(prop.guid,sObjectMgr.GetCreatureData(prop.guid)); props.emplace(std::make_pair(prop.kind, prop.guid), prop); return true;
     }
     else
     {
@@ -663,10 +705,10 @@ bool Manager::Restore(Prop const& prop)
         if(!StartTransaction()) return false;
         obj->SetRespawnTime(300); obj->SaveToDB(prop.map);
         sObjectMgr.NewGOData(prop.guid).instanciatedContinentInstanceId=map->GetInstanceId();
-        WorldDatabase.PExecute("INSERT INTO camps_prop (guid,account,camp,entry) VALUES (%u,%u,%u,%u)",prop.guid,prop.owner,prop.camp,prop.entry);
+        WorldDatabase.PExecute("INSERT INTO camps_prop (guid,kind,account,camp,entry) VALUES (%u,0,%u,%u,%u)",prop.guid,prop.owner,prop.camp,prop.entry);
         if(!Commit()) { sObjectMgr.DeleteGOData(prop.guid); return false; }
         if(!obj->LoadFromDB(prop.guid,map)) { failed=true; enabled=false; return false; }
-        map->Add(obj.release()); sObjectMgr.AddGameobjectToGrid(prop.guid,sObjectMgr.GetGOData(prop.guid)); props.emplace(prop.guid,prop); return true;
+        map->Add(obj.release()); sObjectMgr.AddGameobjectToGrid(prop.guid,sObjectMgr.GetGOData(prop.guid)); props.emplace(std::make_pair(prop.kind, prop.guid), prop); return true;
     }
 }
 }

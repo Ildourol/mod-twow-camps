@@ -12,9 +12,9 @@ end
 table.insert = tinsert
 table.remove = tremove
 
-local TC = { serial = 0, ready = false, isConnecting = false, token = nil, page = 0, view = "CATALOG",
+local TC = { serial = 0, ready = false, isConnecting = false, token = nil, page = 0, pageSize = 16, view = "CATALOG",
     rows = {}, queue = {}, nextSend = 0, selected = nil, mode = "CAMP", step = 0.5, totalPages = 1,
-    editEntry = nil, editKind = 0, campUsage = nil, campRadius = 40, isPublic = false,
+    editEntry = nil, editKind = 0, campUsage = nil, campCap = 100, campRadius = 40, isPublic = false,
     chosenRadius = 40, chosenPublic = false, campFilter = 0, hasCamp = false, myCampId = nil }
 
 -- Register frame for standard ESC key closing
@@ -518,7 +518,7 @@ setTooltip(kindToggleBtn, "Entity Type", "Cycle manual spawn ID resolution betwe
 
 local quickSpawnBtn = button("Spawn", 182, -106, 80, function()
     local val = tonumber(directEntryBox:GetText())
-    if val and val > 0 then
+    if val and val > 0 and math.floor(val) == val then
         if TC.token then request("CANCEL", {TC.token}) end
         request("PREVIEW", {val, quickSpawnKind})
         message("Spawning " .. kindNames[quickSpawnKind] .. " ID " .. val .. "...")
@@ -611,10 +611,20 @@ pageText:SetPoint("TOPLEFT", frame, "TOPLEFT", 412, -67)
 pageText:SetWidth(46); pageText:SetJustifyH("CENTER")
 pageText:SetText("1/1")
 
-local nextPageBtn = button(">", 460, -64, 20, function() TC.page = TC.page + 1; refresh() end, 20)
+local nextPageBtn = button(">", 460, -64, 20, function()
+    if not TC.totalPages or (TC.page + 1 < TC.totalPages) then
+        TC.page = TC.page + 1; refresh()
+    end
+end, 20)
 setTooltip(nextPageBtn, "Next", "Browse next page")
 
-local skipPageBtn = button(">>", 482, -64, 22, function() TC.page = TC.page + 10; refresh() end, 20)
+local skipPageBtn = button(">>", 482, -64, 22, function()
+    if not TC.totalPages then
+        TC.page = TC.page + 10; refresh()
+    elseif TC.page + 1 < TC.totalPages then
+        TC.page = math.min(TC.totalPages - 1, TC.page + 10); refresh()
+    end
+end, 20)
 setTooltip(skipPageBtn, "Skip +10", "Skip forward 10 pages")
 
 local function scrollTable(dir)
@@ -798,7 +808,7 @@ for i = 1, 16 do
                     message("Previewing " .. (row.name or row.id) .. "...")
                 end
             elseif row.kind == "object" then
-                request("EDIT", {row.id})
+                request("EDIT", {row.id, row.entityKind or 0})
             end
         end
         lastRowClickTime = now
@@ -967,23 +977,24 @@ ownedActionsFrame:SetPoint("TOPLEFT", tableFrame, "BOTTOMLEFT", 0, -6)
 ownedActionsFrame:Hide()
 
 local btnEdit = button("Edit Spawn", 0, 0, 74, function()
-    if TC.selected and TC.selected.kind == "object" then request("EDIT", {TC.selected.id}) end
+    if TC.selected and TC.selected.kind == "object" then request("EDIT", {TC.selected.id, TC.selected.entityKind or 0}) end
 end, 24, ownedActionsFrame)
 setTooltip(btnEdit, "Edit Spawn", "Activate precision transform controls to adjust position or rotation of this placed object.")
 
 local btnDuplicate = button("Duplicate", 78, 0, 74, function()
-    if TC.selected and TC.selected.kind == "object" then request("DUPLICATE", {TC.selected.id}) end
+    if TC.selected and TC.selected.kind == "object" then request("DUPLICATE", {TC.selected.id, TC.selected.entityKind or 0}) end
 end, 24, ownedActionsFrame)
 setTooltip(btnDuplicate, "Duplicate Spawn", "Spawn an identical clone of this object at its current position for quick placement.")
 
 local btnDelete = button("Delete Spawn", 156, 0, 80, function()
     if TC.selected and TC.selected.kind == "object" then
         local delId = TC.selected.id
+        local delKind = TC.selected.entityKind or 0
         if TC.token then request("CANCEL", {TC.token}) end
-        request("DELETE", {delId})
+        request("DELETE", {delId, delKind})
         message("Force deleting spawn #" .. delId .. "...")
         for i = table.getn(TC.rows), 1, -1 do
-            if tostring(TC.rows[i].id) == tostring(delId) then
+            if tostring(TC.rows[i].id) == tostring(delId) and (TC.rows[i].entityKind or 0) == delKind then
                 tremove(TC.rows, i)
             end
         end
@@ -1306,13 +1317,14 @@ refresh = function()
             entries = TurtleCampsDB.recent
         end
         local nEntries = table.getn(entries)
-        for i=TC.page*8+1,math.min(nEntries,TC.page*8+8) do
+        local perPage = TC.pageSize or 16
+        for i=TC.page*perPage+1,math.min(nEntries,TC.page*perPage+perPage) do
             local e=entries[i]
             local eKind = tonumber(e.entityKind) or (e.kind == "npc" and 1 or (e.kind == "item" and 2 or 0))
             local kTag = (eKind == 1) and "npc" or ((eKind == 2) and "item" or "prop")
             tinsert(TC.rows,{kind=kTag,entityKind=eKind,id=e.entry,name=e.name,category="(Saved)",detail=e.name.." (Saved Entry "..e.entry..")"})
         end
-        local totalPages = math.max(1, math.ceil(nEntries / 8))
+        local totalPages = math.max(1, math.ceil(nEntries / perPage))
         TC.totalPages = totalPages
         pageText:SetText(string.format("%d/%d", TC.page+1, totalPages))
         render()
@@ -1561,13 +1573,15 @@ events:SetScript("OnEvent", function()
         elseif op == "END" then
             local total = tonumber(f[5]) or 0
             local curPage = tonumber(f[6]) or 0
-            local totalPages = math.max(1, math.ceil(total / 8))
+            local perPage = TC.pageSize or 16
+            local totalPages = math.max(1, math.ceil(total / perPage))
             TC.totalPages = totalPages
             pageText:SetText(string.format("%d/%d", curPage + 1, totalPages))
             render()
             message(f[4] .. ": " .. total .. " results, page " .. (curPage + 1))
         elseif op == "HELLO" then
             TC.ready = f[4] == "1"; TC.mode = f[5] == "1" and "GM" or "CAMP"
+            TC.pageSize = tonumber(f[8]) or 16
             TC.isConnecting = false
             if TC.ready then
                 statusDot:SetText("|cff00ff00\226\151\143|r")
@@ -1618,23 +1632,24 @@ events:SetScript("OnEvent", function()
             updateButtonStates()
         elseif op == "DELETED" then
             local delId = f[4]
+            local delKind = tonumber(f[5])
             TC.token = nil; TC.editEntry = nil
             hudCoords:SetText("|cff00ff00Deleted spawn #" .. delId .. "|r")
             message("Deleted spawn #" .. delId)
-            if TC.selected and tostring(TC.selected.id) == tostring(delId) then
+            if TC.selected and tostring(TC.selected.id) == tostring(delId) and (delKind == nil or (TC.selected.entityKind or 0) == delKind) then
                 TC.selected = nil
                 update2DPicture(nil)
                 updateWebLink()
             end
             for i = table.getn(TC.rows), 1, -1 do
-                if tostring(TC.rows[i].id) == tostring(delId) then
+                if tostring(TC.rows[i].id) == tostring(delId) and (delKind == nil or (TC.rows[i].entityKind or 0) == delKind) then
                     tremove(TC.rows, i)
                 end
             end
             render()
             updateButtonStates()
             if TC.view == "OBJECTS" then
-                request("OBJECTS", {TC.page or 0})
+                request("OBJECTS", {TC.page or 0, TC.campFilter or 0})
             end
         elseif op == "UNDONE" then
             TC.token = nil; TC.editEntry = nil
@@ -1642,7 +1657,7 @@ events:SetScript("OnEvent", function()
             message("Action undone.")
             updateButtonStates()
             if TC.view == "OBJECTS" then
-                request("OBJECTS", {TC.page or 0})
+                request("OBJECTS", {TC.page or 0, TC.campFilter or 0})
             end
         elseif op == "CLAIMED" then
             TC.hasCamp = true
@@ -1682,6 +1697,7 @@ events:SetScript("OnEvent", function()
             updateButtonStates()
         elseif op == "STATUS" then
             TC.campUsage = f[6] .. " / " .. f[7]
+            TC.campCap = tonumber(f[7]) or 100
             TC.campRadius = tonumber(f[8]) or 40
             TC.chosenRadius = TC.campRadius
             TC.hasCamp = (f[10] == "1")
@@ -1714,13 +1730,17 @@ events:SetScript("OnEvent", function()
             elseif errCode == "OBJECT_GM_ONLY" then
                 message("|cffffaa00Placement rejected: Staff / GM permission required for this object.|r")
             elseif errCode == "PROP_CAP" then
-                message("|cffffaa00Camp limit reached (max " .. (TC.campUsage and TC.campUsage.cap or 100) .. " props). Remove an existing prop first.|r")
+                message("|cffffaa00Camp limit reached (max " .. (TC.campCap or 100) .. " props). Remove an existing prop first.|r")
+            elseif errCode == "AMBIGUOUS_ID" then
+                message("|cffff3333Ambiguous ID: both a GameObject and Creature share this ID. Specify kind (0=Object, 1=Creature) or select from the list.|r")
             elseif errCode == "PREVIEW_REJECTED" then
                 message("|cffff3333Server preview rejected: Check camp radius, permissions, or switch to GM Mode.|r")
             elseif errCode == "SAVE_REJECTED" then
                 message("|cffff3333Save rejected: Location is outside your camp boundary or prop limit reached.|r")
-            elseif errCode == "MODULE_DISABLED" or errCode == "DISABLED_OR_PERMISSION" then
-                message("|cffff3333Server: TurtleCamps is disabled. Set Camps.Enable = 1 in mod-twow-camps.conf|r")
+            elseif errCode == "MODULE_DISABLED" then
+                message("|cffff3333Server: TurtleCamps is unavailable. If Camps.Enable is already 1, check the server startup output for [camps] errors.|r")
+            elseif errCode == "DISABLED_OR_PERMISSION" then
+                message("|cffff3333Server: TurtleCamps is unavailable or access was denied. Check server startup output and camp permissions.|r")
             elseif errCode == "PLAYER_CAMPS_DISABLED" then
                 message("|cffffaa00Server: Player camps are disabled. Set Camps.Players = 1 in mod-twow-camps.conf or use GM Mode.|r")
             elseif errCode == "GM_PERMISSION_REQUIRED" or errCode == "PERMISSION" then
@@ -1808,25 +1828,36 @@ SlashCmdList["TURTLECAMPS"] = function(msg)
             return
         end
         if cmd == "delete" or cmd == "del" or cmd == "remove" then
-            local guid = tonumber(arg)
+            local _, _, idStr, kindStr = string.find(arg, "^(%d+)%s*(%a*)")
+            local guid = tonumber(idStr)
             if guid and guid > 0 then
                 if not TC.ready then connect(true) end
                 if TC.token then request("CANCEL", {TC.token}) end
-                request("DELETE", {guid})
+                local delKind = nil
+                if kindStr and kindStr ~= "" then
+                    kindStr = string.lower(kindStr)
+                    if kindStr == "npc" or kindStr == "creature" or kindStr == "1" then delKind = 1
+                    elseif kindStr == "prop" or kindStr == "go" or kindStr == "object" or kindStr == "0" then delKind = 0 end
+                end
+                if delKind ~= nil then
+                    request("DELETE", {guid, delKind})
+                else
+                    request("DELETE", {guid})
+                end
                 message("Force deleting spawn #" .. guid .. "...")
                 for i = table.getn(TC.rows), 1, -1 do
-                    if tostring(TC.rows[i].id) == tostring(guid) then
+                    if tostring(TC.rows[i].id) == tostring(guid) and (delKind == nil or (TC.rows[i].entityKind or 0) == delKind) then
                         tremove(TC.rows, i)
                     end
                 end
-                if TC.selected and tostring(TC.selected.id) == tostring(guid) then
+                if TC.selected and tostring(TC.selected.id) == tostring(guid) and (delKind == nil or (TC.selected.entityKind or 0) == delKind) then
                     TC.selected = nil
                     update2DPicture(nil)
                     updateWebLink()
                 end
                 render()
             else
-                message("Usage: /tc delete <guid>")
+                message("Usage: /tc delete <guid> [object|creature]")
             end
             return
         end
@@ -1841,7 +1872,7 @@ SlashCmdList["TURTLECAMPS"] = function(msg)
                     elseif kindStr == "item" or kindStr == "2" then kind = 2 end
                 end
                 if not frame:IsShown() then frame:Show() end
-                connect(true)
+                if not TC.ready then connect(true) end
                 if TC.token then request("CANCEL", {TC.token}) end
                 request("PREVIEW", {entry, kind})
                 message("Previewing entry " .. entry .. " (type " .. kind .. ")...")

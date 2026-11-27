@@ -53,14 +53,15 @@ private:
     uint32_t cap = 100, timeout = 120, nextToken = 1, travelCooldown = 60, minGmSecurity = 2;
     float radius = 40, spacing = 100;
     std::map<uint32_t, Camp> camps;
-    std::map<uint32_t, Prop> props;
-    std::map<uint32_t, Override> overrides;
+    std::map<std::pair<uint8_t, uint32_t>, Prop> props;
+    std::map<std::pair<uint8_t, uint32_t>, Override> overrides;
     std::map<uint32_t, Client> clients;
     std::set<uint32_t> forbiddenMaps, forbiddenZones, forbiddenAreas;
     std::mutex cleanupMutex;
     std::set<uint32_t> cleanupQueue;
     bool cleanupAll = false;
     bool GM(Player* player) const;
+    Override const* FindOverride(uint32_t entry, uint8_t kind) const;
     bool Allowed(Player* player, Client const& client) const;
     bool Location(Player* player, Client const& client, Transform const& pos, bool claiming = false) const;
     unsigned Count(uint32_t account) const;

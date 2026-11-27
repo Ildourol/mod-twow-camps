@@ -11,6 +11,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace Camps
 {
@@ -77,7 +78,7 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
     }
     auto token=[&]() { uint32_t t=0; return !r.args.empty() && UInt(r.args[0],t) && t && t==c.edit.token && now-c.edit.touched<=timeout*1000 && c.edit.map==p->GetMapId() && c.edit.instance==p->GetInstanceId(); };
     auto editReply=[&]() { auto const& e=c.edit; send("EDIT",{S(e.token),S(e.entry),F(e.working.x),F(e.working.y),F(e.working.z),F(e.working.o),S(unsigned(e.kind))}); };
-    auto busy=[&](uint32_t guid) { for(auto const& pair:clients) if(pair.second.edit.source==guid) return true; return false; };
+    auto busy=[&](uint32_t guid, uint8_t kind) { for(auto const& pair:clients) if(pair.second.edit.source==guid && pair.second.edit.kind==kind) return true; return false; };
     auto owned=[&](Prop const& prop) { return prop.map==p->GetMapId() && (c.gmMode || prop.owner==account); };
     if(r.op=="SEARCH")
     {
@@ -86,6 +87,11 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
         if(!UInt(r.args[2],page) || page>50000 || r.args[0].size()>48 || r.args[1].size()>32) { error("QUERY"); return; }
         if(now-c.lastSearch<750) { error("SEARCH_RATE"); return; } c.lastSearch=now;
         std::string query=Lower(r.args[0]),category=Lower(r.args[1]); uint32_t entry=0; bool numeric=UInt(query,entry);
+        if(category=="tradegoods") category="trade goods";
+        else if(category=="weapons" || category=="armors" || category=="consumables" || category=="containers" || category=="books" ||
+            category=="beasts" || category=="demons" || category=="elementals" || category=="giants" || category=="humanoids" ||
+            category=="critters" || category=="mechanicals" || category=="totems")
+            category.pop_back();
         unsigned count=0, returned=0;
         send("BEGIN",{"CATALOG",S(page)});
         auto process = [&](CatalogEntry const& t)
@@ -180,10 +186,16 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
     }
     if(r.op=="PREVIEW" || r.op=="EDIT" || r.op=="DUPLICATE" || r.op=="NEAREST")
     {
-        if(r.op=="PREVIEW" ? (r.args.size()!=1 && r.args.size()!=2) : (r.args.size()!=1)) { error("ARGUMENTS"); return; }
-        uint32_t id=0; if(!UInt(r.args[0],id)) { error("ID"); return; }
+        bool allowTwoArgs = (r.op=="PREVIEW" || r.op=="EDIT" || r.op=="DUPLICATE");
+        if(allowTwoArgs ? (r.args.size()!=1 && r.args.size()!=2) : (r.args.size()!=1)) { error("ARGUMENTS"); return; }
+        uint32_t id=0; if(!UInt(r.args[0],id) || (r.op!="NEAREST" && !id)) { error("ID"); return; }
         uint32_t kindVal = 0;
-        if(r.op=="PREVIEW" && r.args.size()==2) { UInt(r.args[1], kindVal); }
+        bool hasKind = (r.args.size() == 2);
+        if(hasKind)
+        {
+            uint32_t maxKind = (r.op=="PREVIEW") ? 2u : 1u;
+            if(!UInt(r.args[1], kindVal) || kindVal > maxKind) { error("ARGUMENTS"); return; }
+        }
         Prop const* source=nullptr;
         if(r.op=="NEAREST")
         {
@@ -191,25 +203,46 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
             float best=60;
             for(auto const& pair:props)
             {
-                auto const& prop=pair.second; if(!owned(prop) || busy(prop.guid)) continue;
+                auto const& prop=pair.second; if(!owned(prop) || busy(prop.guid, prop.kind)) continue;
                 float dx=prop.pos.x-p->GetPositionX(),dy=prop.pos.y-p->GetPositionY();
                 float distance=std::sqrt(dx*dx+dy*dy);
                 if(id && distance>0.1f && (dx*std::cos(p->GetOrientation())+dy*std::sin(p->GetOrientation()))/distance<0.7071f) continue;
                 if(distance<best) { best=distance; source=&prop; kindVal=source->kind; }
             }
         }
-        else if(r.op!="PREVIEW") { auto it=props.find(id); if(it!=props.end()) { source=&it->second; kindVal=source->kind; } }
+        else if(r.op!="PREVIEW")
+        {
+            if(hasKind)
+            {
+                auto it=props.find({uint8_t(kindVal), id});
+                if(it!=props.end()) { source=&it->second; }
+            }
+            else
+            {
+                auto it0=props.find({0, id});
+                auto it1=props.find({1, id});
+                if(it0!=props.end() && it1!=props.end()) { error("AMBIGUOUS_ID"); return; }
+                if(it0!=props.end()) { source=&it0->second; kindVal=0; }
+                else if(it1!=props.end()) { source=&it1->second; kindVal=1; }
+            }
+        }
         else if(r.args.size()==1)
         {
-            if(sObjectMgr.GetGameObjectInfo(id)) kindVal = 0;
-            else if(sObjectMgr.GetCreatureTemplate(id)) kindVal = 1;
-            else if(sObjectMgr.GetItemPrototype(id)) kindVal = 2;
+            bool hasGo = sObjectMgr.GetGameObjectInfo(id) != nullptr;
+            bool hasCr = sObjectMgr.GetCreatureTemplate(id) != nullptr;
+            bool hasIt = sObjectMgr.GetItemPrototype(id) != nullptr;
+            if(int(hasGo) + int(hasCr) + int(hasIt) > 1) { error("AMBIGUOUS_ID"); return; }
+            if(hasGo) kindVal = 0;
+            else if(hasCr) kindVal = 1;
+            else if(hasIt) kindVal = 2;
         }
         if(r.op!="PREVIEW" && !source) { error("NOT_FOUND"); return; }
         uint32_t targetEntry = source ? source->entry : id;
         if(r.op == "PREVIEW")
         {
             if(kindVal == 2) { error("ITEM_CANNOT_SPAWN"); return; }
+            if((kindVal == 0 && !sObjectMgr.GetGameObjectInfo(targetEntry)) ||
+               (kindVal == 1 && !sObjectMgr.GetCreatureTemplate(targetEntry))) { error("NOT_FOUND"); return; }
             if(!c.gmMode && !camps.count(account)) { error("NO_CAMP"); return; }
             if(!c.gmMode && !Safe(targetEntry, uint8_t(kindVal))) { error("OBJECT_UNSAFE"); return; }
             CatalogEntry cat = GetTemplate(targetEntry, uint8_t(kindVal));
@@ -258,26 +291,42 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
     }
     if(r.op=="DELETE")
     {
-        if(!exact(1)) return;
-        uint32_t id; if(!UInt(r.args[0],id)) { error("ID"); return; }
-        if(!props.count(id))
+        if(r.args.size()!=1 && r.args.size()!=2) { error("ARGUMENTS"); return; }
+        uint32_t id=0; if(!UInt(r.args[0],id) || !id) { error("ID"); return; }
+        bool hasKind = (r.args.size()==2);
+        uint32_t kindVal = 0;
+        if(hasKind && (!UInt(r.args[1], kindVal) || kindVal > 1)) { error("ARGUMENTS"); return; }
+        auto propIt = props.end();
+        if(hasKind)
+            propIt = props.find({uint8_t(kindVal), id});
+        else
         {
-            auto res = WorldDatabase.PQuery("SELECT account, camp, entry FROM camps_prop WHERE guid=%u", id);
+            auto it0 = props.find({0, id});
+            auto it1 = props.find({1, id});
+            if(it0 != props.end() && it1 != props.end()) { error("AMBIGUOUS_ID"); return; }
+            propIt = (it0 != props.end()) ? it0 : it1;
+        }
+        if(propIt == props.end())
+        {
+            std::unique_ptr<QueryResult> res(hasKind
+                ? WorldDatabase.PQuery("SELECT account, camp, entry, kind FROM camps_prop WHERE guid=%u AND kind=%u", id, kindVal)
+                : WorldDatabase.PQuery("SELECT account, camp, entry, kind FROM camps_prop WHERE guid=%u", id));
             if(res)
             {
+                if(!hasKind && res->GetRowCount() > 1) { error("AMBIGUOUS_ID"); return; }
                 auto f = res->Fetch();
                 uint32_t ownerAcc = f[0].GetUInt32();
                 if(!c.gmMode && ownerAcc != account) { error("OWNERSHIP"); return; }
                 uint32_t campId = f[1].GetUInt32();
                 uint32_t entry = f[2].GetUInt32();
-                uint8_t kind = 0;
+                uint8_t kind = f[3].GetUInt8();
                 uint32_t mapId = p->GetMapId();
                 Transform tpos{0,0,0,0};
-                if(sObjectMgr.GetCreatureData(id)) { kind = 1; auto cd = sObjectMgr.GetCreatureData(id); mapId = cd->position.mapId; tpos = {cd->position.x, cd->position.y, cd->position.z, cd->position.o}; }
-                else if(sObjectMgr.GetGOData(id)) { kind = 0; auto gd = sObjectMgr.GetGOData(id); mapId = gd->position.mapId; tpos = {gd->position.x, gd->position.y, gd->position.z, gd->position.o}; }
+                if(kind == 1 && sObjectMgr.GetCreatureData(id)) { auto cd = sObjectMgr.GetCreatureData(id); mapId = cd->position.mapId; tpos = {cd->position.x, cd->position.y, cd->position.z, cd->position.o}; }
+                else if(kind == 0 && sObjectMgr.GetGOData(id)) { auto gd = sObjectMgr.GetGOData(id); mapId = gd->position.mapId; tpos = {gd->position.x, gd->position.y, gd->position.z, gd->position.o}; }
                 Prop fallbackProp{id, ownerAcc, campId, entry, mapId, tpos, kind};
                 if(!Erase(fallbackProp)) { error("DELETE_FAILED"); return; }
-                send("DELETED",{S(id)}); return;
+                send("DELETED",{S(id), S(unsigned(kind))}); return;
             }
             else if(c.gmMode)
             {
@@ -285,32 +334,37 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
                 uint32_t entry = 0;
                 uint32_t mapId = p->GetMapId();
                 Transform tpos{0,0,0,0};
-                if(sObjectMgr.GetCreatureData(id)) { kind = 1; auto cd = sObjectMgr.GetCreatureData(id); entry = cd->creature_id[0]; mapId = cd->position.mapId; tpos = {cd->position.x, cd->position.y, cd->position.z, cd->position.o}; }
-                else if(sObjectMgr.GetGOData(id)) { kind = 0; auto gd = sObjectMgr.GetGOData(id); entry = gd->id; mapId = gd->position.mapId; tpos = {gd->position.x, gd->position.y, gd->position.z, gd->position.o}; }
+                auto cd = sObjectMgr.GetCreatureData(id);
+                auto gd = sObjectMgr.GetGOData(id);
+                if(!hasKind && cd && gd) { error("AMBIGUOUS_ID"); return; }
+                if((!hasKind || kindVal == 1) && cd) { kind = 1; entry = cd->creature_id[0]; mapId = cd->position.mapId; tpos = {cd->position.x, cd->position.y, cd->position.z, cd->position.o}; }
+                else if((!hasKind || kindVal == 0) && gd) { kind = 0; entry = gd->id; mapId = gd->position.mapId; tpos = {gd->position.x, gd->position.y, gd->position.z, gd->position.o}; }
+                else { error("ID"); return; }
                 Prop fallbackProp{id, account, 0, entry, mapId, tpos, kind};
                 if(!Erase(fallbackProp)) { error("DELETE_FAILED"); return; }
-                send("DELETED",{S(id)}); return;
+                send("DELETED",{S(id), S(unsigned(kind))}); return;
             }
             error("ID"); return;
         }
-        auto const& prop = props.at(id);
+        auto const& prop = propIt->second;
         if(!c.gmMode && prop.owner != account) { error("OWNERSHIP"); return; }
-        for(auto const& pair:clients) if(pair.first!=player && pair.second.edit.source==id) { error("BUSY"); return; }
-        if(c.edit.token && c.edit.source==id) Cancel(c);
+        for(auto const& pair:clients) if(pair.first!=player && pair.second.edit.source==id && pair.second.edit.kind==prop.kind) { error("BUSY"); return; }
+        if(c.edit.token && c.edit.source==id && c.edit.kind==prop.kind) Cancel(c);
         Prop copy = prop;
         if(!Erase(copy)) { error("DELETE_FAILED"); return; }
-        Push(c,Undo::Remove,copy); send("DELETED",{S(id)}); return;
+        Push(c,Undo::Remove,copy); send("DELETED",{S(id), S(unsigned(copy.kind))}); return;
     }
     if(r.op=="UNDO")
     {
         if(!exact(0)) return;
         if(c.edit.token || c.undo.empty()) { error("UNDO_EMPTY_OR_BUSY"); return; }
         Undo u=c.undo.back(); auto old=u.before;
-        if(!owned(old) || busy(old.guid) || !Safe(old.entry, old.kind)) { error("UNDO_PERMISSION"); return; }
+        if(!owned(old) || busy(old.guid, old.kind) || !Safe(old.entry, old.kind)) { error("UNDO_PERMISSION"); return; }
         bool ok=false;
-        if(u.kind==Undo::Create && props.count(old.guid) && owned(props.at(old.guid))) ok=Erase(props.at(old.guid));
+        auto oldKey = std::make_pair(old.kind, old.guid);
+        if(u.kind==Undo::Create && props.count(oldKey) && owned(props.at(oldKey))) ok=Erase(props.at(oldKey));
         else if(u.kind==Undo::Remove && props.size()<10000 && (c.gmMode || Count(account)<cap)) ok=Restore(old);
-        else if(u.kind==Undo::Move && props.count(old.guid) && Current(props.at(old.guid)) && owned(props.at(old.guid)))
+        else if(u.kind==Undo::Move && props.count(oldKey) && Current(props.at(oldKey)) && owned(props.at(oldKey)))
         {
             auto object=Resolve(old);
             if(object && !WorldDatabase.InTransaction() && WorldDatabase.BeginTransaction())
@@ -322,22 +376,22 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
                     Relocate(object,old.pos);
                     if(auto cr = dynamic_cast<Creature*>(object)) cr->SaveToDB(old.map);
                     ok=Commit();
-                    if(ok) { props[old.guid]=old; sObjectMgr.AddCreatureToGrid(old.guid,sObjectMgr.GetCreatureData(old.guid)); }
+                    if(ok) { props[oldKey]=old; sObjectMgr.AddCreatureToGrid(old.guid,sObjectMgr.GetCreatureData(old.guid)); }
                     else
                     {
-                        Relocate(object,props.at(old.guid).pos); sObjectMgr.NewOrExistCreatureData(old.guid)=originalData;
+                        Relocate(object,props.at(oldKey).pos); sObjectMgr.NewOrExistCreatureData(old.guid)=originalData;
                         sObjectMgr.AddCreatureToGrid(old.guid,sObjectMgr.GetCreatureData(old.guid));
                     }
                 }
                 else
                 {
                     GameObjectData originalData=*sObjectMgr.GetGOData(old.guid);
-                    Transform prior=props.at(old.guid).pos;
+                    Transform prior=props.at(oldKey).pos;
                     sObjectMgr.RemoveGameobjectFromGrid(old.guid,sObjectMgr.GetGOData(old.guid));
                     Relocate(object,old.pos);
                     if(auto go = dynamic_cast<GameObject*>(object)) go->SaveToDB();
                     ok=Commit();
-                    if(ok) { props[old.guid]=old; sObjectMgr.AddGameobjectToGrid(old.guid,sObjectMgr.GetGOData(old.guid)); }
+                    if(ok) { props[oldKey]=old; sObjectMgr.AddGameobjectToGrid(old.guid,sObjectMgr.GetGOData(old.guid)); }
                     else
                     {
                         Relocate(object,prior); sObjectMgr.NewGOData(old.guid)=originalData;
@@ -428,7 +482,7 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
         std::vector<Prop> remove;
         for(auto const& pair:props) if(pair.second.camp==account)
         {
-            if(pair.second.owner!=account || pair.second.map!=home.map || !Current(pair.second) || busy(pair.first) || !Resolve(pair.second) || Resolve(pair.second)->IsDeleted()) { error("LOAD_CAMP_OR_BUSY"); return; }
+            if(pair.second.owner!=account || pair.second.map!=home.map || !Current(pair.second) || busy(pair.second.guid, pair.second.kind) || !Resolve(pair.second) || Resolve(pair.second)->IsDeleted()) { error("LOAD_CAMP_OR_BUSY"); return; }
             remove.push_back(pair.second);
         }
         if(WorldDatabase.InTransaction() || !WorldDatabase.BeginTransaction()) { error("DATABASE"); return; }
@@ -468,7 +522,7 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
             auto object=Resolve(prop);
             if(auto go = dynamic_cast<GameObject*>(object)) { go->SetRespawnTime(0); go->Delete(); }
             else if(auto cr = dynamic_cast<Creature*>(object)) { cr->AddObjectToRemoveList(); }
-            props.erase(prop.guid);
+            props.erase({prop.kind, prop.guid});
         }
         camps.erase(account);
         for(auto& pair:clients) pair.second.undo.clear();

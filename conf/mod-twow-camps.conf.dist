@@ -89,7 +89,7 @@ Camps.TravelCooldownSeconds = 60
 # Minimum account security level required for unrestricted GM World Builder mode.
 # GM mode allows placing decorative scenery props anywhere in the open world without
 # claiming an account campsite territory first.
-#   1 = SEC_MODERATOR (Moderator / Trial GM)
+#   1 = SEC_OBSERVER (Observer)
 #   2 = SEC_MODERATOR (Moderator)
 #   3 = SEC_DEVELOPER (Developer / Senior GM)
 #   4 = SEC_ADMINISTRATOR (Administrator)
