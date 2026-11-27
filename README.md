@@ -1,7 +1,5 @@
 # Turtle Camps
 
-![Fantasy adventurers and equipment around a campfire](readme-cover.png)
-
 Create persistent player camps and decorate them with curated props. Preview placements, adjust position, elevation and rotation, and manage camp visibility. Authorized GMs can also build in the open world.
 
 ## Install
