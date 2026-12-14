@@ -14,3 +14,7 @@ Create persistent player camps and decorate them with curated props. Preview pla
 Copy `addon/TurtleCamps` to the client’s `Interface/AddOns` directory and use `/tc` to open the editor. Review the player permissions, zone restrictions and prop limits in the configuration template.
 
 The World SQL initializes the catalog and persistence tables. Remove placed scenery through the module before uninstalling if you want to clear it from the world. See the [license](LICENSE).
+
+## Database Setup (VMaNGOS)
+
+`Database.AutoUpdate.Enabled = 1` in `mangosd.conf` does **not** auto-import this module's SQL files. Import `data/sql/world/*.sql` into your `mangos` (world) database manually before starting `mangosd`.
