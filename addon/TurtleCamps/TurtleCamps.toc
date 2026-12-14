@@ -1,0 +1,8 @@
+## Interface: 11200
+## Title: TurtleCamps
+## Notes: Server-authoritative camp and decorative world editor for Turtle 1.18.1.
+## Author: mod-twow-camps contributors
+## Version: 0.3.0
+## SavedVariables: TurtleCampsDB
+Bindings.xml
+TurtleCamps.lua
