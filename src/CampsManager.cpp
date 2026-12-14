@@ -67,17 +67,36 @@ bool IdList(std::string const& text, std::set<uint32_t>& out)
         out.insert(id); if(end==std::string::npos) return true; start=end+1;
     }
 }
+
+float CreatureDisplayScale(CreatureInfo const& info)
+{
+    return info.display_scale[0] != 0.0f ? info.display_scale[0] : Unit::GetScaleForDisplayId(info.display_id[0]);
+}
+
+bool HasCreatureDisplay(CreatureInfo const& info)
+{
+    if (!info.display_id[0] || !sCreatureDisplayInfoStore.LookupEntry(info.display_id[0]))
+        return false;
+
+    float const scale = CreatureDisplayScale(info);
+    return std::isfinite(scale) && scale > 0.0f;
+}
+
+bool HasItemDisplay(ItemPrototype const& item)
+{
+    return item.Name1 && *item.Name1 && item.DisplayInfoID != 0;
+}
 }
 bool Manager::SafeGameObject(uint32_t entry) const
 {
-    auto t = sObjectMgr.GetGameObjectInfo(entry);
+    auto t = sObjectMgr.GetGameObjectTemplate(entry);
     if (!t || t->name.empty()) return false;
     if (t->type != GAMEOBJECT_TYPE_GENERIC && 
         t->type != GAMEOBJECT_TYPE_CHAIR && 
         t->type != GAMEOBJECT_TYPE_SPELL_FOCUS && 
         t->type != GAMEOBJECT_TYPE_MAP_OBJECT)
         return false;
-    if (t->ScriptId || t->PhaseQuestId || t->MinMoneyLoot || t->MaxMoneyLoot ||
+    if (t->ScriptId || t->MinMoneyLoot || t->MaxMoneyLoot ||
         !t->displayId || !std::isfinite(t->size) || t->size <= 0 ||
         !sGameObjectDisplayInfoStore.LookupEntry(t->displayId)) return false;
     auto q = sObjectMgr.GetGOQuestRelationsMapBounds(entry);
@@ -123,14 +142,12 @@ Override const* Manager::FindOverride(uint32_t entry, uint8_t kind) const
 bool Manager::SafeCreature(uint32_t entry) const
 {
     auto c = sObjectMgr.GetCreatureTemplate(entry);
-    if (!c || c->name.empty() || c->display_id[0] == 0 ||
-        !sCreatureDisplayInfoStore.LookupEntry(c->display_id[0]) ||
-        !std::isfinite(c->scale) || c->scale <= 0.0f) return false;
-    if (c->rank != CREATURE_ELITE_NORMAL || c->script_id || c->phase_quest_id ||
+    if (!c || c->name.empty() || !HasCreatureDisplay(*c)) return false;
+    if (c->rank != CREATURE_ELITE_NORMAL || c->script_id ||
         c->npc_flags || c->loot_id || c->pickpocket_loot_id || c->skinning_loot_id ||
         c->gold_max || c->trainer_id || c->vendor_id) return false;
-    if (c->flags_extra & (CREATURE_FLAG_EXTRA_INVISIBLE | CREATURE_FLAG_EXTRA_NO_TARGET |
-                          CREATURE_FLAG_EXTRA_INSTANCE_BIND | CREATURE_FLAG_EXTRA_GUARD)) return false;
+    if ((c->flags_extra & (CREATURE_FLAG_EXTRA_INVISIBLE | CREATURE_FLAG_EXTRA_NO_TARGET | CREATURE_FLAG_EXTRA_GUARD)) ||
+        (c->static_flags2 & CREATURE_STATIC_FLAG_2_LOCK_TAPPERS_TO_RAID_ON_DEATH)) return false;
     if (entry == 1842) return false;
     auto q = sObjectMgr.GetCreatureQuestRelationsMapBounds(entry);
     auto involved = sObjectMgr.GetCreatureQuestInvolvedRelationsMapBounds(entry);
@@ -139,8 +156,7 @@ bool Manager::SafeCreature(uint32_t entry) const
 bool Manager::SafeItem(uint32_t entry) const
 {
     auto proto = sObjectMgr.GetItemPrototype(entry);
-    return proto && !proto->Name1.empty() && proto->DisplayInfoID != 0 &&
-           proto->ScriptId == 0 && proto->StartQuest == 0;
+    return proto && HasItemDisplay(*proto) && proto->StartQuest == 0;
 }
 bool Manager::Safe(uint32_t entry, uint8_t kind) const
 {
@@ -149,16 +165,14 @@ bool Manager::Safe(uint32_t entry, uint8_t kind) const
         if (kind == 1)
         {
             auto c = sObjectMgr.GetCreatureTemplate(entry);
-            return c && !c->name.empty() && c->display_id[0] != 0 &&
-                   sCreatureDisplayInfoStore.LookupEntry(c->display_id[0]) &&
-                   std::isfinite(c->scale) && c->scale > 0.0f;
+            return c && !c->name.empty() && HasCreatureDisplay(*c);
         }
         if (kind == 2)
         {
             auto p = sObjectMgr.GetItemPrototype(entry);
-            return p && !p->Name1.empty() && p->DisplayInfoID != 0;
+            return p && HasItemDisplay(*p);
         }
-        auto t = sObjectMgr.GetGameObjectInfo(entry);
+        auto t = sObjectMgr.GetGameObjectTemplate(entry);
         return t && !t->name.empty() && t->displayId != 0 &&
                std::isfinite(t->size) && t->size > 0 &&
                sGameObjectDisplayInfoStore.LookupEntry(t->displayId);
@@ -182,7 +196,8 @@ CatalogEntry Manager::GetTemplate(uint32_t entry, uint8_t kind) const
         {
             out.display = c->display_id[0];
             out.type = c->type;
-            out.size = c->scale > 0.0f ? c->scale : 1.0f;
+            float const scale = CreatureDisplayScale(*c);
+            out.size = scale > 0.0f ? scale : 1.0f;
             out.name = c->name.substr(0, 48);
             out.category = (ov && !ov->category.empty()) ? ov->category : GetCreatureTypeName(c->type);
             out.player = Safe(entry, 1);
@@ -195,14 +210,14 @@ CatalogEntry Manager::GetTemplate(uint32_t entry, uint8_t kind) const
             out.display = proto->DisplayInfoID;
             out.type = proto->Class;
             out.size = 1.0f;
-            out.name = proto->Name1.substr(0, 48);
+            out.name = std::string(proto->Name1 ? proto->Name1 : "").substr(0, 48);
             out.category = (ov && !ov->category.empty()) ? ov->category : GetItemClassName(proto->Class);
             out.player = Safe(entry, 2);
         }
     }
     else
     {
-        if (auto t = sObjectMgr.GetGameObjectInfo(entry))
+        if (auto t = sObjectMgr.GetGameObjectTemplate(entry))
         {
             out.display = t->displayId;
             out.type = t->type;
@@ -293,7 +308,7 @@ void Manager::Load()
         if (!camp.owner || !MapManager::IsValidMapCoord(camp.map,camp.pos.x,camp.pos.y,camp.pos.z,camp.pos.o)) return;
         camps.emplace(camp.owner,camp);
     } while (rows->NextRow());
-    rows.reset(WorldDatabase.Query("SELECT guid,kind,account,camp,entry FROM camps_prop ORDER BY kind,guid LIMIT 10000"));
+    rows = WorldDatabase.Query("SELECT guid,kind,account,camp,entry FROM camps_prop ORDER BY kind,guid LIMIT 10000");
     if (rows) do
     {
         auto f = rows->Fetch(); Prop prop;
@@ -318,7 +333,7 @@ void Manager::Load()
         }
         props.emplace(std::make_pair(prop.kind, prop.guid), prop);
     } while (rows->NextRow());
-    rows.reset(WorldDatabase.Query("SELECT entry,kind,enabled,player_allowed,category FROM camps_catalog_override ORDER BY kind,entry LIMIT 20000"));
+    rows = WorldDatabase.Query("SELECT entry,kind,enabled,player_allowed,category FROM camps_catalog_override ORDER BY kind,entry LIMIT 20000");
     if (rows) do { auto f=rows->Fetch(); overrides.emplace(std::make_pair(f[1].GetUInt8(),f[0].GetUInt32()),Override{f[2].GetBool(),f[3].GetBool(),f[4].GetCppString().substr(0,32)}); } while(rows->NextRow());
     if(camps.size()!=counts->Fetch()[0].GetUInt32() || props.size()!=counts->Fetch()[1].GetUInt32() || overrides.size()!=counts->Fetch()[2].GetUInt32())
     { sLog.outError("[camps] Incomplete table load; disabled."); return; }
@@ -470,7 +485,7 @@ bool Manager::Begin(Player* p, Client& c, uint32_t entry, Prop const* source, bo
     if(source && !duplicate)
     {
         auto obj=Resolve(*source); if(!obj || obj->IsDeleted()) return false;
-        edit.live=source->guid; edit.source=source->guid; edit.originalActive=obj->isActiveObject(); obj->SetActiveObjectState(true);
+        edit.live=source->guid; edit.source=source->guid; edit.originalActive=obj->IsActiveObject(); obj->SetActiveObjectState(true);
     }
     else
     {

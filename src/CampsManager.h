@@ -13,7 +13,17 @@ class ChatHandler;
 namespace Camps
 {
 struct Transform { float x = 0, y = 0, z = 0, o = 0; };
-struct Camp { uint32_t owner = 0, map = 0; Transform pos; bool publicVisit = false; float radius = 40.0f; };
+struct Camp
+{
+    Camp() = default;
+    Camp(uint32_t owner, uint32_t map, Transform const& pos, bool publicVisit, float radius)
+        : owner(owner), map(map), pos(pos), publicVisit(publicVisit), radius(radius) {}
+
+    uint32_t owner = 0, map = 0;
+    Transform pos;
+    bool publicVisit = false;
+    float radius = 40.0f;
+};
 struct Prop { uint32_t guid = 0, owner = 0, camp = 0, entry = 0, map = 0; Transform pos; uint8_t kind = 0; };
 struct CatalogEntry { uint32_t entry = 0, display = 0, type = 0; float size = 1.0f; std::string name, category; bool player = true; uint8_t kind = 0; };
 struct Edit

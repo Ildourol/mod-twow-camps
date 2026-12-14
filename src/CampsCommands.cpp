@@ -25,7 +25,9 @@ float Dist(Transform const& a,Transform const& b) { return std::sqrt((a.x-b.x)*(
 }
 void Manager::Handle(ChatHandler* h, std::string const& input)
 {
-    auto p=h->GetPlayer(); if(!p || !h->GetSession()) return;
+    auto session = h->GetSession();
+    auto p = session ? session->GetPlayer() : nullptr;
+    if (!p) return;
     Request r;
     auto send=[&](std::string const& op,std::vector<std::string> const& fields)
     {
@@ -34,7 +36,7 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
         else h->SendSysMessage(Reply(r.id,"ERROR",{"RESPONSE_SIZE"}).c_str());
     };
     auto error=[&](std::string const& code) { send("ERROR",{code}); };
-    uint32_t player=p->GetGUIDLow(), account=h->GetSession()->GetAccountId();
+    uint32_t player=p->GetGUIDLow(), account=session->GetAccountId();
     if(!clients.count(player) && clients.size()>=4096) { error("BUSY"); return; }
     auto& c=clients[player]; auto now=Now();
     if(now-c.lastAction<200) return;
@@ -52,7 +54,7 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
     if(r.op=="RELOAD")
     {
         if(!exact(0)) return;
-        if(h->GetSession()->GetSecurity()<SEC_ADMINISTRATOR) { error("PERMISSION"); return; }
+        if(session->GetSecurity()<SEC_ADMINISTRATOR) { error("PERMISSION"); return; }
         Load(); send("RELOAD",{enabled?"1":"0"}); return;
     }
     if(r.op=="STATUS")
@@ -228,7 +230,7 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
         }
         else if(r.args.size()==1)
         {
-            bool hasGo = sObjectMgr.GetGameObjectInfo(id) != nullptr;
+            bool hasGo = sObjectMgr.GetGameObjectTemplate(id) != nullptr;
             bool hasCr = sObjectMgr.GetCreatureTemplate(id) != nullptr;
             bool hasIt = sObjectMgr.GetItemPrototype(id) != nullptr;
             if(int(hasGo) + int(hasCr) + int(hasIt) > 1) { error("AMBIGUOUS_ID"); return; }
@@ -241,7 +243,7 @@ void Manager::Handle(ChatHandler* h, std::string const& input)
         if(r.op == "PREVIEW")
         {
             if(kindVal == 2) { error("ITEM_CANNOT_SPAWN"); return; }
-            if((kindVal == 0 && !sObjectMgr.GetGameObjectInfo(targetEntry)) ||
+            if((kindVal == 0 && !sObjectMgr.GetGameObjectTemplate(targetEntry)) ||
                (kindVal == 1 && !sObjectMgr.GetCreatureTemplate(targetEntry))) { error("NOT_FOUND"); return; }
             if(!c.gmMode && !camps.count(account)) { error("NO_CAMP"); return; }
             if(!c.gmMode && !Safe(targetEntry, uint8_t(kindVal))) { error("OBJECT_UNSAFE"); return; }
